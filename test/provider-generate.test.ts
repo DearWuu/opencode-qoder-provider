@@ -5,8 +5,6 @@ import { join } from "node:path"
 
 import { DEFAULT_PERMISSION_MODE, MAX_PROMPT_BYTES } from "../src/options.mjs"
 import { ModelFallbackError } from "../src/result.mjs"
-import { readReasoningEffort } from "../src/provider.mjs"
-import { OUTPUT_CONSTRAINT } from "../src/prompt.mjs"
 import { makeProvider, tempDir, withFakeEnv, PROMPT } from "./provider-test-helpers.ts"
 
 /** 与 test/fixtures/fake-qoder.mjs 的 `bridge` 模式保持一致。 */
@@ -370,9 +368,10 @@ test("doGenerate bridges host function tools through the text protocol", async (
 
     const recorded = JSON.parse(readFileSync(record, "utf8"))
     const argv: string[] = recorded.argv
-    // 宿主 system 消息落成 --append-system-prompt-file 临时文件，不再混进 stdin 的用户文本。
-    assert.equal(argv.includes("--append-system-prompt"), false)
-    const appended = recorded.systemPrompt.content as string
+    const appendIndex = argv.indexOf("--append-system-prompt")
+    assert.ok(appendIndex >= 0)
+    const appended = argv[appendIndex + 1]!
+    // 宿主 system 消息走 --append-system-prompt，不再混进 stdin 的用户文本。
     assert.match(appended, /^be brief\n\n/)
     assert.match(appended, /<tool_call>\{"name": "<tool name>", "arguments": \{\.\.\.\}\}<\/tool_call>/)
     assert.match(appended, /- bash: Run a shell command/)
@@ -406,9 +405,8 @@ test("doGenerate keeps the old behaviour when toolBridge is disabled", async () 
     const argv = (JSON.parse(readFileSync(record, "utf8")) as { argv: string[] }).argv
     assert.equal(argv.includes("--strict-mcp-config"), false)
     assert.equal(argv.includes("--tools"), false)
-    // system 仍然单独走 --append-system-prompt-file，但不含工具协议。
-    const recordedFull = JSON.parse(readFileSync(record, "utf8"))
-    assert.equal(recordedFull.systemPrompt.content, "be brief")
+    // system 仍然单独走 --append-system-prompt，但不含工具协议。
+    assert.equal(argv[argv.indexOf("--append-system-prompt") + 1], "be brief")
   })
 })
 
@@ -470,62 +468,56 @@ for (const variant of ["qodercn", "qoder"] as const) {
       assert.deepEqual(result.content.map((part: { type: string }) => part.type), ["text", "tool-call", "tool-call"])
       assert.deepEqual(result.finishReason, { unified: "tool-calls", raw: "end_turn" })
 
-      const recordedReply = JSON.parse(readFileSync(record, "utf8"))
-      const argv = recordedReply.argv as string[]
+      const argv = (JSON.parse(readFileSync(record, "utf8")) as { argv: string[] }).argv
       assert.equal(argv.includes("--strict-mcp-config"), true)
       assert.deepEqual(argv.slice(argv.indexOf("--tools")), ["--tools", ""])
-      assert.equal(argv.includes("--append-system-prompt"), false)
-      assert.match(recordedReply.systemPrompt.content, /must call at least one tool/)
+      assert.match(argv[argv.indexOf("--append-system-prompt") + 1]!, /must call at least one tool/)
     })
   })
 }
 
-test("readReasoningEffort reads the provider-scoped option first, then top-level, then call options", () => {
-  assert.equal(
-    readReasoningEffort(
-      { providerOptions: { qodercn: { reasoningEffort: "high" }, reasoningEffort: "low" }, reasoningEffort: "medium" },
-      "qodercn",
-    ),
-    "high",
-  )
-  assert.equal(readReasoningEffort({ providerOptions: { reasoningEffort: "low" }, reasoningEffort: "medium" }, "qodercn"), "low")
-  assert.equal(readReasoningEffort({ reasoningEffort: "medium" }, "qodercn"), "medium")
-  // 其他 provider 的键不参与读取。
-  assert.equal(readReasoningEffort({ providerOptions: { other: { reasoningEffort: "high" } } }, "qodercn"), undefined)
-  // 高优先级层给的是非法值时继续看下一层。
-  assert.equal(
-    readReasoningEffort({ providerOptions: { qodercn: { reasoningEffort: "bogus" } }, reasoningEffort: "high" }, "qodercn"),
-    "high",
-  )
-  for (const value of ["bogus", "", 5, null, undefined]) {
-    assert.equal(readReasoningEffort({ reasoningEffort: value }, "qodercn"), undefined)
-  }
-  assert.equal(readReasoningEffort(undefined, "qodercn"), undefined)
+test("doGenerate forwards the reasoning variant and reports an unknown effort as a warning", async () => {
+  const { provider, dir, logFile } = makeProvider()
+  const model = provider.languageModel("Auto")
+  const record = join(dir, "record.json")
+  const argvOf = () => (JSON.parse(readFileSync(record, "utf8")) as { argv: string[] }).argv
+
+  await withFakeEnv({ FAKE_QODER_RECORD: record }, async () => {
+    const result = await model.doGenerate({ prompt: PROMPT, providerOptions: { qodercn: { reasoningEffort: "xhigh" } } })
+    assert.deepEqual(result.warnings, [])
+    const argv = argvOf()
+    const index = argv.indexOf("--reasoning-effort")
+    assert.deepEqual(argv.slice(index, index + 2), ["--reasoning-effort", "xhigh"])
+  })
+  assert.equal(JSON.parse(readFileSync(logFile, "utf8").trim()).reasoning, "xhigh")
+
+  // 非法强度不传 CLI、不让调用失败，以 warning 交还给宿主。
+  await withFakeEnv({ FAKE_QODER_RECORD: record }, async () => {
+    const result = await model.doGenerate({ prompt: PROMPT, providerOptions: { qodercn: { reasoningEffort: "ultra" } } })
+    assert.equal(result.warnings.length, 1)
+    assert.equal(result.warnings[0]!.type, "other")
+    assert.match(result.warnings[0]!.message, /"ultra"/)
+    assert.equal(argvOf().includes("--reasoning-effort"), false)
+  })
 })
 
-test("doGenerate forwards the reasoning effort and the visible output constraint to the CLI", async () => {
+test("the bridged doGenerate forwards thinking off and keeps --tools last", async () => {
   const { provider, dir } = makeProvider()
   const model = provider.languageModel("Auto")
   const record = join(dir, "record.json")
-  await withFakeEnv({ FAKE_QODER_RECORD: record }, async () => {
-    await model.doGenerate({ prompt: PROMPT, providerOptions: { qodercn: { reasoningEffort: "xhigh" } } })
-  })
-  const recorded = JSON.parse(readFileSync(record, "utf8"))
-  const argv = recorded.argv as string[]
-  assert.equal(argv[argv.indexOf("--reasoning-effort") + 1], "xhigh")
-  assert.equal(argv.includes("--append-system-prompt"), false)
-  const system = recorded.systemPrompt.content as string
-  assert.ok(system.startsWith("be brief\n\n# Visible output constraints"))
-  assert.ok(system.includes(OUTPUT_CONSTRAINT))
-})
 
-test("doGenerate sends no --reasoning-effort for auto or unknown values", async () => {
-  const { provider, dir } = makeProvider()
-  const model = provider.languageModel("Auto")
-  const record = join(dir, "record.json")
-  await withFakeEnv({ FAKE_QODER_RECORD: record }, async () => {
-    await model.doGenerate({ prompt: PROMPT, providerOptions: { qodercn: { reasoningEffort: "auto" } } })
+  await withFakeEnv({ FAKE_QODER_MODE: "bridge", FAKE_QODER_RECORD: record }, async () => {
+    const result = await model.doGenerate({
+      prompt: PROMPT,
+      tools: BRIDGE_TOOLS,
+      providerOptions: { qodercn: { thinking: { type: "disabled" } } },
+    })
+    // 档位合法：warnings 只剩 provider 工具被跳过的那一条。
+    assert.equal(result.warnings.length, 1)
+    assert.match(result.warnings[0]!.message, /web_search/)
+    const argv = (JSON.parse(readFileSync(record, "utf8")) as { argv: string[] }).argv
+    const index = argv.indexOf("--thinking")
+    assert.deepEqual(argv.slice(index, index + 2), ["--thinking", "disabled"])
+    assert.deepEqual(argv.slice(argv.indexOf("--tools")), ["--tools", ""])
   })
-  const argv = (JSON.parse(readFileSync(record, "utf8")) as { argv: string[] }).argv
-  assert.equal(argv.includes("--reasoning-effort"), false)
 })

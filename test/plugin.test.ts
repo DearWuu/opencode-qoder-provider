@@ -199,12 +199,7 @@ test("the plugin registers the discovered models of each variant with text and i
   )
   assert.equal(cnModels[0].modelID, "Auto")
   assert.equal(cnModels[0].providerID, "qodercn")
-  assert.deepEqual(cnModels[0].capabilities, {
-    tools: true,
-    input: ["text", "image"],
-    output: ["text"],
-    reasoning: { supported: true, effort: ["none", "low", "medium", "high", "xhigh", "max"] },
-  })
+  assert.deepEqual(cnModels[0].capabilities, { tools: true, input: ["text", "image"], output: ["text"] })
   assert.deepEqual(cnModels[0].limit, { context: 200_000, output: 32_000 })
   assert.deepEqual(cnModels[0].cost, [])
   assert.equal(cnModels[0].package, harness.providerAdds[0].info.package)
@@ -217,6 +212,26 @@ test("the plugin registers the discovered models of each variant with text and i
   )
   assert.equal(intlModels[0].providerID, "qoder")
   assert.equal(intlModels[0].modelID, "Auto")
+})
+
+test("the plugin offers the reasoning variants on every model of both providers", async () => {
+  const harness = createHarness()
+  await QoderProviderPlugin.setup(harness.ctx as never)
+
+  const expected = ["none", "low", "medium", "high", "xhigh", "max"]
+  assert.equal(harness.providerAdds.length, 2)
+  for (const added of harness.providerAdds) {
+    assert.ok(added.models.length > 0)
+    for (const model of added.models) {
+      assert.deepEqual(
+        model.variants.map((variant: any) => variant.id),
+        expected,
+      )
+    }
+  }
+  const variants = harness.providerAdds[0].models[0].variants
+  assert.deepEqual(variants[0].settings, { thinking: { type: "disabled" } })
+  assert.deepEqual(variants[4].settings, { reasoningEffort: "xhigh" })
 })
 
 test("the plugin registers a /qoder command", async () => {
@@ -647,19 +662,4 @@ test("/qoder refresh never lets a stale slow discovery overwrite the newer catal
   const text = harness.synthetic[harness.synthetic.length - 1]!.text as string
   assert.match(text, /qodercn\/fast-two/)
   assert.equal(/slow-one/.test(text), false)
-})
-
-test("every model registers the reasoning effort variants and capabilities", async () => {
-  const harness = createHarness()
-  await QoderProviderPlugin.setup(harness.ctx as never)
-
-  const expectations = ["none", "low", "medium", "high", "xhigh", "max"]
-  for (const added of harness.providerAdds) {
-    for (const model of added.models) {
-      assert.deepEqual(model.capabilities.reasoning, { supported: true, effort: expectations })
-      assert.deepEqual(model.variants.map((variant: any) => variant.id), expectations)
-      assert.deepEqual(model.variants[0], { id: "none", name: "None", settings: { reasoningEffort: "none" } })
-      assert.deepEqual(model.variants[5], { id: "max", name: "Max", settings: { reasoningEffort: "max" } })
-    }
-  }
 })

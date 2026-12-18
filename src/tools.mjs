@@ -61,10 +61,8 @@ export function renderToolProtocol(tools, toolChoice) {
     "# Available host tools",
     list.length > 0 ? list.join("\n") : "- (no tools are available this turn)",
     "",
-    "# Replies and tool calls",
-    "You may answer normally without calling a tool when no tool is needed, unless this turn explicitly requires a tool.",
-    "Brief progress updates are allowed before tool calls; keep internal analysis out of visible text.",
-    "When a tool is needed, emit one or more tool-call envelopes. Each tool call is a single block:",
+    "# How to call a tool",
+    "Reply with one or more tool calls and nothing else. Each tool call is a single block:",
     `<tool_call>{"name": "<tool name>", "arguments": {...}}</tool_call>`,
     '- "name" must be one of the tool names listed above.',
     '- "arguments" must be a JSON object that satisfies that tool\'s input schema.',
@@ -73,7 +71,6 @@ export function renderToolProtocol(tools, toolChoice) {
     "- After emitting the tool calls, stop and wait. The host answers with a [tool-result]",
     "  block that carries the matching call id. Never invent, guess or write a tool result",
     "  yourself, and never describe a result you did not receive.",
-    "- Do not simulate host acknowledgements or tool receipts.",
   ]
 
   if (toolChoice?.type === "required") {

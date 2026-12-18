@@ -1,27 +1,21 @@
 /**
- * 文件职责：spawn Qoder CLI、把图片附件落成临时文件并以 `--attachment` 传入、把 `--append-system-prompt`
- * 的内联文本落成 `--append-system-prompt-file` 临时文件、写入 stdin、按字节上限收集输出、超时/中断时终止整个进程树；
- * 工具桥接模式在参数层追加 `--append-system-prompt` / `--strict-mcp-config` / `--tools ""`。
+ * 文件职责：spawn Qoder CLI、把图片附件落成临时文件并以 `--attachment` 传入、写入 stdin、按字节上限收集输出、超时/中断时终止整个进程树；
+ * 工具桥接模式在参数层追加 `--append-system-prompt` / `--strict-mcp-config` / `--tools ""`；
+ * 思考档位追加 `--reasoning-effort` / `--thinking`（档位口径见 src/reasoning）。
  * 上游：src/provider.execute、src/catalog（`--list-models` / `--version`）。
- * 下游：node:child_process、node:fs/os/path（临时目录）。
+ * 下游：node:child_process、node:fs/os/path（附件临时目录）、src/reasoning（档位 → 参数）。
  */
 import { spawn } from "node:child_process"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
+import { reasoningArgs } from "./reasoning.mjs"
+
 /** 单次 CLI 运行保留的 stdout 字节上限。 */
 export const MAX_STDOUT_BYTES = 32 * 1024 * 1024
 /** 单次 CLI 运行保留的 stderr 字节上限。 */
 export const MAX_STDERR_BYTES = 8 * 1024
-
-/** Qoder CLI 真实的思考强度枚举（`--reasoning-effort` 实测取值）。 */
-export const REASONING_EFFORTS = ["auto", "none", "low", "medium", "high", "xhigh", "max", "ultracode"]
-
-/** 判断取值是否是 CLI 接受的思考强度。 */
-export function isReasoningEffort(value) {
-  return typeof value === "string" && REASONING_EFFORTS.includes(value)
-}
 
 /** 附件临时文件的扩展名映射；未知类型用 `.bin`，由 CLI 按内容识别。 */
 const ATTACHMENT_EXTENSIONS = {
@@ -53,18 +47,17 @@ const ATTACHMENT_EXTENSIONS = {
  * 并用 `--tools ""` **强制**关闭全部内置工具，让 CLI 退化成纯文本模型、只通过文本信封
  * 请求宿主执行工具。桥接模式优先于 `cliTools`：即使配置了允许清单，内置工具也必须关闭，
  * 否则 CLI 会自己执行工具而宿主收不到调用。
- * `reasoningEffort` 为真实枚举且不是 `auto` 时追加 `--reasoning-effort <value>`；
- * `auto`、`undefined` 与非法值都不传 flag（默认档位由 CLI 决定）。
  *
- * 参数顺序固定为：常规参数 → `--append-system-prompt` → `--reasoning-effort` →
- * `--strict-mcp-config` → `--add-dir` → 附件（`runCli` 插入）→ `--tools ""` 收尾。
- * `runCli` 在 spawn 前把这一对参数原位改写成 `--append-system-prompt-file <path>`（临时文件），
- * 位置不变，避免内联长文本撞上 Windows 32K 命令行上限。
+ * `reasoning` 是宿主为本次调用选定的思考档位：只在选了档位时追加 `--reasoning-effort <档位>`
+ * （关闭思考为 `--thinking disabled`），未选则一个都不传，推理水平完全交给 CLI 与模型默认值。
  *
- * @param {{ modelID?: string, cwd?: string, permissionMode?: string, additionalDirs?: string[], cliTools?: string[] | "", maxOutputTokens?: number, stream?: boolean, bridge?: boolean, appendSystemPrompt?: string, reasoningEffort?: string }} [options]
+ * 参数顺序固定为：常规参数 → `--append-system-prompt` → `--strict-mcp-config` →
+ * `--add-dir` → 附件（`runCli` 插入）→ `--tools ""` 收尾。
+ *
+ * @param {{ modelID?: string, cwd?: string, permissionMode?: string, additionalDirs?: string[], cliTools?: string[] | "", maxOutputTokens?: number, stream?: boolean, bridge?: boolean, appendSystemPrompt?: string, reasoning?: { off?: true, effort?: string, invalid?: string } }} [options]
  * @returns {string[]}
  */
-export function buildCliArgs({ modelID, cwd, permissionMode, additionalDirs, cliTools, maxOutputTokens, stream, bridge, appendSystemPrompt, reasoningEffort } = {}) {
+export function buildCliArgs({ modelID, cwd, permissionMode, additionalDirs, cliTools, maxOutputTokens, stream, bridge, appendSystemPrompt, reasoning } = {}) {
   const bridging = bridge === true
   const args = stream
     ? ["-p", "-o", "stream-json", "--include-partial-messages"]
@@ -73,14 +66,12 @@ export function buildCliArgs({ modelID, cwd, permissionMode, additionalDirs, cli
   args.push("--no-session-persistence")
   if (cwd) args.push("--cwd", cwd)
   if (modelID) args.push("--model", modelID)
+  args.push(...reasoningArgs(reasoning))
   if (Number.isInteger(maxOutputTokens) && maxOutputTokens > 0) {
     args.push("--max-output-tokens", String(maxOutputTokens))
   }
   if (typeof appendSystemPrompt === "string" && appendSystemPrompt.length > 0) {
     args.push("--append-system-prompt", appendSystemPrompt)
-  }
-  if (isReasoningEffort(reasoningEffort) && reasoningEffort !== "auto") {
-    args.push("--reasoning-effort", reasoningEffort)
   }
   if (bridging) {
     args.push("--strict-mcp-config")
@@ -99,39 +90,11 @@ export function buildCliArgs({ modelID, cwd, permissionMode, additionalDirs, cli
 }
 
 /**
- * 把 CLI 路径解析成实际要 spawn 的可执行文件与参数。
- *
- * Windows 上 `.js`/`.mjs`/`.cjs` 没有 shebang 支持，直接 spawn 会报 EFTYPE，必须交给 `node`
- * （由 libuv 在 PATH 上解析成 `node.exe`）；`.cmd`/`.bat` 是批处理脚本，需经 `cmd.exe /d /s /c`
- * 启动。其他平台（Unix 上 `.js` 有 shebang）与普通可执行文件原样返回。
- *
- * @param {string} cliPath
- * @param {string[]} args
- * @param {NodeJS.Platform} [platform]
- * @returns {{ command: string, args: string[] }}
- */
-export function resolveSpawnCommand(cliPath, args, platform = process.platform) {
-  const list = Array.isArray(args) ? args : []
-  const text = String(cliPath ?? "")
-  if (platform === "win32") {
-    if (/\.(?:js|mjs|cjs)$/i.test(text)) {
-      return { command: "node", args: [text, ...list] }
-    }
-    if (/\.(?:cmd|bat)$/i.test(text)) {
-      return { command: process.env.ComSpec ?? "cmd.exe", args: ["/d", "/s", "/c", text, ...list] }
-    }
-  }
-  return { command: cliPath, args: list }
-}
-
-/**
  * spawn Qoder CLI 并收集其输出。
  *
  * 调用方：src/provider.execute、src/catalog（`--list-models` / `--version`）。
  *
  * `attachments` 里的每个图片在 spawn 前写成临时文件并追加 `--attachment <path>`；
- * `--append-system-prompt <text>` 在 spawn 前原位改写成 `--append-system-prompt-file <path>`，
- * 文本写进同一个临时目录（无附件时也新建），避免大段系统提示词撞上 Windows 32K 命令行上限。
  * 临时目录在成功、失败、超时、中断四条路径上都会删除（`finally` 语义）。
  *
  * @param {object} [options]
@@ -151,11 +114,11 @@ export function resolveSpawnCommand(cliPath, args, platform = process.platform) 
  * @returns {Promise<{ code: number|null, stdout: string, stderr: string, durationMs: number, timedOut: boolean, timeoutKind: "idle"|"total"|undefined, aborted: boolean, stdoutTruncated: boolean, stderrTruncated: boolean, lastEventType: string, lastEventAgoMs: number, sawStdout: boolean, sawStderr: boolean }>}
  */
 export async function runCli({ cliPath, args, attachments = [], input, cwd, timeoutMs, idleTimeoutMs, signal, onStdout, collectStdout = true, env = process.env } = {}) {
-  const prepared = prepareInvocation(args, attachments)
+  const prepared = materializeAttachments(attachments)
   try {
     return await spawnCli({
       cliPath,
-      args: prepared.args,
+      args: appendAttachmentArgs(args, prepared.paths),
       input,
       cwd,
       timeoutMs,
@@ -166,18 +129,17 @@ export async function runCli({ cliPath, args, attachments = [], input, cwd, time
       env,
     })
   } finally {
-    removeTempDir(prepared.dir)
+    removeAttachmentDir(prepared.dir)
   }
 }
 
-/** spawn 并等待退出；临时目录由调用方 `runCli` 的 `finally` 删除。 */
+/** spawn 并等待退出；附件临时目录由调用方 `runCli` 的 `finally` 删除。 */
 function spawnCli({ cliPath, args, input, cwd, timeoutMs, idleTimeoutMs, signal, onStdout, collectStdout, env }) {
   return new Promise((resolve, reject) => {
     const startedAt = Date.now()
     let child
     try {
-      const invocation = resolveSpawnCommand(cliPath, args)
-      child = spawn(invocation.command, invocation.args, {
+      child = spawn(cliPath, args, {
         cwd: cwd || undefined,
         env,
         stdio: ["pipe", "pipe", "pipe"],
@@ -374,55 +336,30 @@ function tryParse(value) {
 }
 
 /**
- * spawn 前准备本次调用的临时目录与参数。
+ * 把图片附件写成系统临时目录里的文件。
  *
- * `--append-system-prompt <text>` 原位改写成 `--append-system-prompt-file <path>`：大段系统提示词
- * 留在文件里，避免 Windows 32K 命令行上限（ENAMETOOLONG）。附件与系统提示词共用一个 `mkdtemp`
- * 目录；两者都没有时不建目录。
+ * 每次调用一个独立目录（`mkdtemp`），文件名按附件顺序编号，扩展名由 mediaType 决定，
+ * 未知类型用 `.bin` 交给 CLI 按内容识别。
  *
- * @param {string[]} args
  * @param {Array<{ mediaType?: string, data: Uint8Array | string }>} attachments
- * @returns {{ dir: string | undefined, args: string[] }}
+ * @returns {{ dir: string | undefined, paths: string[] }}
  */
-function prepareInvocation(args, attachments) {
-  const preparedArgs = Array.isArray(args) ? [...args] : []
-  const systemIndex = preparedArgs.indexOf("--append-system-prompt")
-  const hasAttachments = Array.isArray(attachments) && attachments.length > 0
-  if (systemIndex < 0 && !hasAttachments) return { dir: undefined, args: preparedArgs }
+function materializeAttachments(attachments) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return { dir: undefined, paths: [] }
   const dir = mkdtempSync(join(tmpdir(), "qoder-attachments-"))
   try {
-    if (systemIndex >= 0) {
-      const text = String(preparedArgs[systemIndex + 1] ?? "")
-      const path = join(dir, "append-system-prompt.md")
-      writeFileSync(path, text)
-      preparedArgs.splice(systemIndex, systemIndex + 1 < preparedArgs.length ? 2 : 1, "--append-system-prompt-file", path)
-    }
-    const paths = materializeAttachments(dir, attachments)
-    return { dir, args: appendAttachmentArgs(preparedArgs, paths) }
+    const paths = attachments.map((attachment, index) => {
+      const mediaType = String(attachment?.mediaType ?? "").trim().toLowerCase()
+      const extension = ATTACHMENT_EXTENSIONS[mediaType] ?? ".bin"
+      const path = join(dir, `attachment-${index}${extension}`)
+      writeFileSync(path, attachmentBuffer(attachment?.data))
+      return path
+    })
+    return { dir, paths }
   } catch (error) {
-    removeTempDir(dir)
+    removeAttachmentDir(dir)
     throw error
   }
-}
-
-/**
- * 把图片附件写成 `dir` 里的文件。
- *
- * 文件名按附件顺序编号，扩展名由 mediaType 决定，未知类型用 `.bin` 交给 CLI 按内容识别。
- *
- * @param {string} dir 本次调用的临时目录。
- * @param {Array<{ mediaType?: string, data: Uint8Array | string }>} attachments
- * @returns {string[]}
- */
-function materializeAttachments(dir, attachments) {
-  if (!Array.isArray(attachments) || attachments.length === 0) return []
-  return attachments.map((attachment, index) => {
-    const mediaType = String(attachment?.mediaType ?? "").trim().toLowerCase()
-    const extension = ATTACHMENT_EXTENSIONS[mediaType] ?? ".bin"
-    const path = join(dir, `attachment-${index}${extension}`)
-    writeFileSync(path, attachmentBuffer(attachment?.data))
-    return path
-  })
 }
 
 function attachmentBuffer(data) {
@@ -447,7 +384,7 @@ function appendAttachmentArgs(args, paths) {
   return finalArgs
 }
 
-function removeTempDir(dir) {
+function removeAttachmentDir(dir) {
   if (!dir) return
   try {
     rmSync(dir, { recursive: true, force: true })

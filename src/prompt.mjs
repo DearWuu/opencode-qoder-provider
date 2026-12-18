@@ -7,15 +7,6 @@ import { CLI_STDIN_LIMIT_BYTES, MAX_PROMPT_BYTES } from "./options.mjs"
 
 const encoder = new TextEncoder()
 
-export const OUTPUT_CONSTRAINT = [
-  "# Visible output constraints",
-  "Visible text must contain only the answer or deliverable the user requested, or a brief progress update relevant to the task.",
-  "Keep internal analysis and planning in the dedicated reasoning channel, not in visible text.",
-  "Do not simulate conversation role headers, host acknowledgements, tool receipts, or execution results.",
-  "Only the host can provide actual tool results; use the tool-call protocol when an action is needed and wait for its response.",
-  "User-requested analysis reports, explanations, quotations of protocol text, and code examples are allowed as requested content; do not present them as actual host messages or tool execution.",
-].join("\n")
-
 /** prompt 含 Qoder CLI 无法消费的媒体内容时抛出的错误。 */
 export class UnsupportedMediaError extends Error {
   constructor(message) {
@@ -73,14 +64,9 @@ export function serializePrompt(prompt) {
       case "user":
         blocks.push(`[user]\n${renderParts(message.content, "user", attachments)}`)
         break
-      case "assistant": {
-        const content = Array.isArray(message.content)
-          ? message.content.filter((part) => part?.type !== "reasoning")
-          : message.content
-        if (Array.isArray(content) && content.length === 0 && message.content.length > 0) break
-        blocks.push(`[assistant]\n${renderParts(content, "assistant", attachments)}`)
+      case "assistant":
+        blocks.push(`[assistant]\n${renderParts(message.content, "assistant", attachments)}`)
         break
-      }
       case "tool":
         blocks.push(`[tool]\n${renderParts(message.content, "tool", attachments)}`)
         break

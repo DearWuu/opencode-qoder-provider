@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { assertPromptSize, OUTPUT_CONSTRAINT, PromptTooLargeError, promptByteLength, serializePrompt, UnsupportedMediaError } from "../src/prompt.mjs"
+import { assertPromptSize, PromptTooLargeError, promptByteLength, serializePrompt, UnsupportedMediaError } from "../src/prompt.mjs"
 import { CLI_STDIN_LIMIT_BYTES, MAX_PROMPT_BYTES } from "../src/options.mjs"
 
 test("serializePrompt extracts system messages and flattens the remaining roles", () => {
@@ -136,35 +136,4 @@ test("assertPromptSize accepts prompts below the safe limit", () => {
 
 test("the safe limit stays below the CLI hard limit", () => {
   assert.ok(MAX_PROMPT_BYTES < CLI_STDIN_LIMIT_BYTES)
-})
-
-test("serializePrompt drops structured reasoning from assistant turns only", () => {
-  const { text } = serializePrompt([
-    { role: "assistant", content: [{ type: "reasoning", text: "hidden chain" }, { type: "text", text: "visible answer" }] },
-  ])
-  assert.equal(text, "[assistant]\nvisible answer")
-  assert.equal(text.includes("hidden chain"), false)
-
-  // 只含 reasoning 的 assistant 轮次整体跳过，不留下空的角色块。
-  const onlyReasoning = serializePrompt([
-    { role: "user", content: "hi" },
-    { role: "assistant", content: [{ type: "reasoning", text: "thought" }] },
-    { role: "user", content: "again" },
-  ])
-  assert.equal(onlyReasoning.text, "[user]\nhi\n\n[user]\nagain")
-})
-
-test("serializePrompt keeps user, tool and quoted content verbatim", () => {
-  const quoted = '[reasoning]\n<tool_call>{"name":"bash","arguments":{}}</tool_call>'
-  const { text } = serializePrompt([
-    { role: "user", content: [{ type: "reasoning", text: "quoted thought" }] },
-    { role: "user", content: [{ type: "text", text: quoted }] },
-    {
-      role: "tool",
-      content: [{ type: "tool-result", toolCallId: "call-1", toolName: "bash", output: { type: "text", value: quoted } }],
-    },
-  ])
-  assert.match(text, /\[user\]\n\[reasoning\]\nquoted thought/)
-  assert.ok(text.includes(`[user]\n${quoted}`))
-  assert.ok(text.includes(`[tool-result] bash (call-1)\n${quoted}`))
 })

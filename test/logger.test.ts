@@ -37,6 +37,13 @@ test("buildLogEntry keeps only metadata, never the prompt", () => {
   assert.equal("prompt" in entry, false)
   assert.equal("auth" in entry, false)
   assert.equal("token" in entry, false)
+  // 未选思考档位时不落 reasoning 字段。
+  assert.equal("reasoning" in entry, false)
+})
+
+test("buildLogEntry records the reasoning variant when one was selected", () => {
+  const entry = buildLogEntry({ variant: "qodercn", requestedModel: "Auto", reasoning: "none" })
+  assert.equal(entry.reasoning, "none")
 })
 
 test("buildLogEntry records the overseas variant as its own provider", () => {

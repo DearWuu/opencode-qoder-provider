@@ -65,13 +65,13 @@ export function appendCallLog(file, entry) {
  * @param {boolean} [entry.sawResult]
  * @param {boolean} [entry.bridge]
  * @param {number} [entry.toolCalls]
- * @param {string} [entry.reasoningEffort] 实际传给 CLI `--reasoning-effort` 的档位；`auto`/未传时缺省。
+ * @param {string} [entry.reasoning] 本次调用选定的思考档位（`none` 或强度档名）；未选时不落该字段。
  * @returns {Record<string, any>}
  */
 export function buildLogEntry({
   variant, provider, requestedModel, actualModel, usageModelKey, usageModelKeys, credits, durationMs, isError, exitCode,
   sessionId, timedOut, aborted, modelFallback, timeoutKind, lastEventType, lastEventAgoMs,
-  sawStdout, sawStderr, sawTextDelta, sawResult, bridge, toolCalls, reasoningEffort,
+  sawStdout, sawStderr, sawTextDelta, sawResult, bridge, toolCalls, reasoning,
 }) {
   const entry = {
     ts: new Date().toISOString(),
@@ -98,7 +98,7 @@ export function buildLogEntry({
     sawResult,
     bridge,
     toolCalls,
-    reasoningEffort,
+    reasoning,
   }
   for (const key of Object.keys(entry)) {
     if (entry[key] === undefined) delete entry[key]

@@ -91,6 +91,18 @@ qodercli login     # 海外变体（~/.qoder）
 
 模型清单随账号变化，用 `/qoder refresh`（CN）或 `/qoder intl refresh`（海外）刷新对应变体。
 
+### 思考档位
+
+每个模型都带 6 个思考档位：`none`（关闭思考）与 `low`、`medium`、`high`、`xhigh`、`max` 五档强度。引用时写成 `qoder/efficient#high`；在 `/models` 与 Superagent 的子代理默认模型选择器里，选中模型后进入档位列表。
+
+| 档位 | 传给 Qoder CLI 的参数 |
+| --- | --- |
+| `none` | `--thinking disabled` |
+| `low` / `medium` / `high` / `xhigh` / `max` | `--reasoning-effort <档位>` |
+| 未选档位 | 不传任何参数，推理水平交给 CLI 与模型默认值 |
+
+档位只作用于当次调用，不读写 CLI 配置。六档对每个模型都会被 CLI 接受；各模型实际支持哪些强度、未选档位时的默认强度由 Qoder 侧决定（CLI 1.1.107 内置模型目录里 DeepSeek 系默认 `high`、Qwen3.8 系默认 `xhigh`），插件不按模型裁剪。强度不在上表之内时不传 CLI，调用照常完成，并在 AI SDK warnings 里给出 `Qoder provider ignored the reasoning effort …`。当次生效的档位记在调用日志的 `reasoning` 字段。
+
 > **OpenCode 会话内 prompt 级 model 覆盖可能被静默忽略**：向已有会话的 prompt body 里携带 `model` 字段不会报错，但 OpenCode 2.2.6 会按**会话模型**执行并计费，请求里的模型覆盖被丢弃（实测：prompt 级覆盖返回 `delivery:"steer"` 并按会话模型计费）。请用 `/models` 或会话模型设置选择 `qodercn/*` / `qoder/*` 模型，不要依赖 prompt 级覆盖。
 
 > **`/models` 里搜 provider 名搜不到**：上游 2.2.6 的原生模型选择器只按**模型标题/分类（title/category）**过滤搜索文本，不搜 provider 名，输入 `qoder` 会过滤掉全部结果。workaround：直接**清空搜索词**浏览 `QoderCN (Credits)` / `Qoder (Credits)` 分组，或搜模型名（如 `Fast`、`Auto`、`Qwen3.8`）；派 Superagent 时 picker 里可以直接搜 `qoder` 选 `qoder/*` 模型。
@@ -264,7 +276,7 @@ Qwen3.8-Max 0.50x 3时30分后错峰4折
 
 ## 调用日志
 
-每次模型调用写一行 JSON（**不含 prompt、不含回答、不含任何凭证**）。字段包括 `ts`、`variant`、`provider`、`model`、`actualModel`、`modelFallback`、`usageModelKey`、`usageModelKeys`、`credits`、`durationMs`、`isError`、`exitCode` 与 `sessionId`。`variant` 与 `provider` 都是变体 ID（`qodercn` / `qoder`），统计按变体分账。生命周期诊断为 `timeoutKind`（`idle`/`total`）、`lastEventType`、`lastEventAgoMs`、`sawStdout`、`sawStderr`、`sawTextDelta`、`sawResult`，只记录事件类型、布尔标志与耗时，不记录 stdout/stderr 正文。官方 `/usage` 探针不写 `calls.jsonl`。
+每次模型调用写一行 JSON（**不含 prompt、不含回答、不含任何凭证**）。字段包括 `ts`、`variant`、`provider`、`model`、`actualModel`、`modelFallback`、`usageModelKey`、`usageModelKeys`、`credits`、`durationMs`、`isError`、`exitCode` 与 `sessionId`；选了思考档位时另有 `reasoning`（`none` 或强度档名）。`variant` 与 `provider` 都是变体 ID（`qodercn` / `qoder`），统计按变体分账。生命周期诊断为 `timeoutKind`（`idle`/`total`）、`lastEventType`、`lastEventAgoMs`、`sawStdout`、`sawStderr`、`sawTextDelta`、`sawResult`，只记录事件类型、布尔标志与耗时，不记录 stdout/stderr 正文。官方 `/usage` 探针不写 `calls.jsonl`。
 
 同样的数据也会放进 AI SDK 的 `providerMetadata.qoder`，方便上层读取 Credits 与 Qoder session id。仓库不包含真实调用日志。
 
@@ -305,7 +317,7 @@ OpenCode 的工具（包括 Subagent、插件工具、TODO/文件/命令工具�
 - **无会话续传**：每次调用都带 `--no-session-persistence` 起独立 CLI 进程，完整对话每轮重新写 stdin（受 7 MiB 上限约束），不依赖 Qoder session 续聊。
 - **采样参数不透传**：`temperature`、`topP`、`stopSequences` 等 AI SDK 选项没有对应的 CLI flag，会被忽略；`maxOutputTokens` 是唯一透传的采样参数。
 - **输出上限固定**：模型元数据的 `limit.output` 固定为 32000（非 Qoder 实测值）；需要更大输出时用调用级 `maxOutputTokens`。
-- **推理档位不可选**：CLI 支持 `--reasoning-effort` / `--thinking`，插件暂未暴露为模型选项，推理水平由 CLI 与模型默认值决定。
+- **思考档位不含思考预算**：只暴露关闭与五档强度，CLI 的 `--thinking-budget` 与 `--thinking auto` / `adaptive` / `enabled` 没有做成档位。
 - **CLI 自有配置仍会生效**：插件只经命令行参数传参，不读写 `~/.qoder` / `~/.qoder-cn` 的配置文件；桥接调用用 `--strict-mcp-config` 屏蔽用户级 MCP，非桥接调用沿用 CLI 自身的 MCP / hooks / 权限配置。
 - **不传 `--input-format`**：`--input-format=stream-json` 会让 CLI 以 stdin 事件流协议读取输入，与纯文本 prompt 不兼容；prompt 只能以纯文本写 stdin。
 - **流式**：`doStream` 用 `-o stream-json --include-partial-messages`（隐藏参数，1.1.90 bundle 实证）驱动 CLI，把 `content_block_delta` 的 `text_delta` 实时映射为 AI SDK `text-delta`，`thinking_delta` 映射为 `reasoning-delta`（不混入正文）；最终 `assistant` 事件不会重复输出已流式的文本。流式路径由解析器增量消费 stdout 字节，**不保留/解码原始 stdout 副本**（截断检测照常，超限即失败）。CLI 未产生任何 `text_delta` 时（旧版本或空 text 块）：先合法关闭所有已打开的块，再用全新 id `qoder-text-fallback` 把 `result` 的完整文本作为一个新 text 块输出，**不会复用或重开已关闭块的 id**。`doGenerate` 保持单文档 `-o json`。流中缺少 `result` 事件会明确失败。

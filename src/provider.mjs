@@ -2,12 +2,13 @@
  * 文件职责：Qoder provider runtime：把 AI SDK V3 的 doGenerate/doStream 落到 Qoder CLI 调用，并写调用日志；
  * 宿主传入工具时启用文本协议桥接（`<tool_call>` 信封 ↔ AI SDK tool-call part）。
  * 上游：provider.mjs 再导出、index.ts 的 createQoder。
- * 下游：src/cli、src/logger、src/prompt、src/result、src/stream、src/options、src/tools。
+ * 下游：src/cli、src/logger、src/prompt、src/result、src/stream、src/options、src/reasoning、src/tools。
  */
-import { MAX_STDOUT_BYTES, buildCliArgs, isReasoningEffort, parseCliResult, runCli } from "./cli.mjs"
+import { MAX_STDOUT_BYTES, buildCliArgs, parseCliResult, runCli } from "./cli.mjs"
 import { appendCallLog, buildLogEntry } from "./logger.mjs"
-import { OUTPUT_CONSTRAINT, assertPromptSize, serializePrompt } from "./prompt.mjs"
+import { assertPromptSize, serializePrompt } from "./prompt.mjs"
 import { ModelFallbackError, buildGenerateResult, detectFallback, summarizeModelUsage } from "./result.mjs"
+import { invalidReasoningWarning, reasoningLabel, resolveReasoning } from "./reasoning.mjs"
 import { createStreamJsonParser } from "./stream.mjs"
 import { createToolCallScanner, extractToolCalls, functionTools, renderToolProtocol, translateNativeToolCall } from "./tools.mjs"
 import { resolveOptions } from "./options.mjs"
@@ -104,8 +105,8 @@ export function createLanguageModel(modelID, resolved) {
         }
       }
 
-      const constraint = resolved.toolBridge === true ? OUTPUT_CONSTRAINT : undefined
-      const appendSystemPrompt = [system, constraint, plan.protocol].filter(Boolean).join("\n\n") || undefined
+      const appendSystemPrompt = [system, plan.protocol].filter(Boolean).join("\n\n") || undefined
+      const reasoning = callReasoning(resolved, callOptions)
       const outcome = await execute({
         modelID,
         resolved,
@@ -115,17 +116,17 @@ export function createLanguageModel(modelID, resolved) {
         maxOutputTokens: callOptions.maxOutputTokens,
         bridge: plan.bridge,
         appendSystemPrompt,
-        reasoningEffort: readReasoningEffort(callOptions, resolved.variantId),
+        reasoning,
       })
-      return outcome.result
+      const warning = invalidReasoningWarning(reasoning)
+      return warning ? { ...outcome.result, warnings: [...outcome.result.warnings, warning] } : outcome.result
     },
     async doStream(callOptions = {}) {
       const { text, system, attachments } = serializePrompt(callOptions.prompt)
       assertPromptSize(text)
       const plan = toolBridgePlan(resolved, callOptions)
-      const constraint = resolved.toolBridge === true ? OUTPUT_CONSTRAINT : undefined
-      const appendSystemPrompt = [system, constraint, plan.protocol].filter(Boolean).join("\n\n") || undefined
-      const reasoningEffort = readReasoningEffort(callOptions, resolved.variantId)
+      const appendSystemPrompt = [system, plan.protocol].filter(Boolean).join("\n\n") || undefined
+      const reasoning = callReasoning(resolved, callOptions)
       const maxOutputTokens = callOptions.maxOutputTokens
       const abortController = new AbortController()
       const externalSignal = callOptions.abortSignal
@@ -234,7 +235,9 @@ export function createLanguageModel(modelID, resolved) {
               if (call) rememberNativeCall(call)
             },
           })
-          emit({ type: "stream-start", warnings: plan.warnings })
+          // 档位非法的告警随首个事件下发：桥接模式的 doGenerate 就是从这里拿到 warnings 的。
+          const warning = invalidReasoningWarning(reasoning)
+          emit({ type: "stream-start", warnings: warning ? [...plan.warnings, warning] : plan.warnings })
           try {
             const outcome = await execute({
               modelID,
@@ -246,8 +249,8 @@ export function createLanguageModel(modelID, resolved) {
               maxOutputTokens,
               bridge: plan.bridge,
               appendSystemPrompt,
-              reasoningEffort,
               nativeToolCalls: nativeCalls,
+              reasoning,
             })
             if (cancelled) return
             if (!parser.sawTextDelta) {
@@ -329,6 +332,21 @@ export function createLanguageModel(modelID, resolved) {
 }
 
 /**
+ * 读取宿主为本次调用选定的思考档位。
+ *
+ * 宿主把所选档位的 settings 原样放进 `providerOptions[providerID]`；没选档位时该键下没有档位设置。
+ *
+ * 调用方：createLanguageModel 的 doGenerate、doStream。
+ *
+ * @param {Record<string, any>} resolved `resolveOptions` 的结果；`variantId` 即 provider ID。
+ * @param {Record<string, any>} [callOptions]
+ * @returns {{ off?: true, effort?: string, invalid?: string } | undefined}
+ */
+function callReasoning(resolved, callOptions = {}) {
+  return resolveReasoning(callOptions.providerOptions?.[resolved.variantId])
+}
+
+/**
  * 决定本次调用是否启用工具桥接，并渲染要追加进 system 的协议说明。
  *
  * - `resolved.toolBridge` 关闭或宿主本轮没有 function 工具：`bridge: false`，不带协议；
@@ -373,38 +391,10 @@ function toolCallId(index) {
 }
 
 /**
- * 读出本次调用的思考强度。
- *
- * 读取顺序：`providerOptions[providerId].reasoningEffort` →
- * `providerOptions[providerId].settings.reasoningEffort`（opencode 内置变体形状）→
- * `providerOptions.reasoningEffort`（顶层兼容）→ `callOptions.reasoningEffort`。
- * 只接受 Qoder CLI 的真实枚举；非法值与缺省一律返回 `undefined`。
- *
- * 调用方：src/provider 的 doGenerate/doStream。
- *
- * @param {Record<string, any>} [callOptions]
- * @param {string} [providerId]
- * @returns {string | undefined}
+ * 执行一次 Qoder CLI 调用，并把结果翻译成 AI SDK V3 的形状。
+ * `reasoning` 是宿主选定的思考档位（见 src/reasoning）：未选或非法时不传任何 CLI 参数。
  */
-export function readReasoningEffort(callOptions = {}, providerId) {
-  const providerOptions = callOptions?.providerOptions
-  const scoped = providerId ? providerOptions?.[providerId] : undefined
-  const candidates = [
-    scoped?.reasoningEffort,
-    scoped?.settings?.reasoningEffort,
-    providerOptions?.reasoningEffort,
-    callOptions?.reasoningEffort,
-  ]
-  for (const candidate of candidates) {
-    if (isReasoningEffort(candidate)) return candidate
-  }
-  return undefined
-}
-
-/** 执行一次 Qoder CLI 调用，并把结果翻译成 AI SDK V3 的形状。 */
-async function execute({ modelID, resolved, prompt, attachments, signal, parser, maxOutputTokens, bridge, appendSystemPrompt, reasoningEffort, nativeToolCalls }) {
-  // 实际下发给 CLI 的档位：auto（默认档）与非法值都不传 flag，日志里也只记真正生效的档位。
-  const effectiveReasoningEffort = isReasoningEffort(reasoningEffort) && reasoningEffort !== "auto" ? reasoningEffort : undefined
+async function execute({ modelID, resolved, prompt, attachments, signal, parser, maxOutputTokens, bridge, appendSystemPrompt, nativeToolCalls, reasoning }) {
   const args = buildCliArgs({
     modelID,
     cwd: resolved.cwd,
@@ -415,7 +405,7 @@ async function execute({ modelID, resolved, prompt, attachments, signal, parser,
     stream: parser !== undefined,
     bridge: bridge === true,
     appendSystemPrompt,
-    reasoningEffort: effectiveReasoningEffort,
+    reasoning,
   })
 
   const run = await runCli({
@@ -438,9 +428,9 @@ async function execute({ modelID, resolved, prompt, attachments, signal, parser,
     requestedModel: modelID,
     durationMs: run.durationMs,
     exitCode: run.code,
+    reasoning: reasoningLabel(reasoning),
     ...diagnostics,
     bridge: bridge === true,
-    reasoningEffort: effectiveReasoningEffort,
     ...entry,
   })
 

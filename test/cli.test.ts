@@ -6,15 +6,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import {
-  MAX_STDERR_BYTES,
-  MAX_STDOUT_BYTES,
-  buildCliArgs,
-  killTree,
-  parseCliResult,
-  resolveSpawnCommand,
-  runCli,
-} from "../src/cli.mjs"
+import { MAX_STDERR_BYTES, MAX_STDOUT_BYTES, buildCliArgs, killTree, parseCliResult, runCli } from "../src/cli.mjs"
 
 const FAKE_CLI = fileURLToPath(new URL("./fixtures/fake-qoder.mjs", import.meta.url))
 
@@ -68,6 +60,28 @@ test("buildCliArgs keeps the variadic --tools flag last", () => {
   assert.deepEqual(buildCliArgs({ cliTools: [] }).slice(-2), ["--tools", ""])
   assert.equal(buildCliArgs({ cliTools: undefined }).includes("--tools"), false)
   assert.equal(buildCliArgs({ additionalDirs: [] }).includes("--add-dir"), false)
+})
+
+test("buildCliArgs forwards the reasoning variant right after --model and not at all when unset", () => {
+  const pair = (args: string[], flag: string) => args.slice(args.indexOf(flag), args.indexOf(flag) + 2)
+
+  const effort = buildCliArgs({ modelID: "Auto", reasoning: { effort: "low" }, cliTools: ["Read"] })
+  assert.deepEqual(pair(effort, "--reasoning-effort"), ["--reasoning-effort", "low"])
+  assert.equal(effort.indexOf("--reasoning-effort"), effort.indexOf("--model") + 2)
+  assert.equal(effort.includes("--thinking"), false)
+  // --tools 是变长参数，档位参数排在它前面。
+  assert.deepEqual(effort.slice(effort.indexOf("--tools")), ["--tools", "Read"])
+
+  const off = buildCliArgs({ modelID: "Auto", reasoning: { off: true } })
+  assert.deepEqual(pair(off, "--thinking"), ["--thinking", "disabled"])
+  assert.equal(off.includes("--reasoning-effort"), false)
+
+  // 未选档位与非法档位都不传：推理水平交给 CLI 默认，非法值由调用方告警。
+  for (const reasoning of [undefined, { invalid: "ultra" }]) {
+    const args = buildCliArgs({ modelID: "Auto", reasoning })
+    assert.equal(args.includes("--reasoning-effort"), false)
+    assert.equal(args.includes("--thinking"), false)
+  }
 })
 
 test("buildCliArgs forwards maxOutputTokens only for positive integers", () => {
@@ -141,34 +155,6 @@ test("the CLI receives the prompt as plain text on stdin", async () => {
   assert.equal(recorded.argv.includes("--input-format"), false)
   assert.equal(recorded.argv.includes("--no-session-persistence"), true)
   assert.deepEqual(recorded.argv.slice(0, 3), ["-p", "-o", "json"])
-})
-
-test("runCli rewrites --append-system-prompt into --append-system-prompt-file and removes the temp dir", async () => {
-  const dir = tempDir()
-  const record = join(dir, "record.json")
-  const systemPrompt = "tool bridge protocol line\n".repeat(2000)
-  const args = buildCliArgs({ modelID: "Auto", bridge: true, appendSystemPrompt: systemPrompt })
-  const originalIndex = args.indexOf("--append-system-prompt")
-
-  const run = await runCli({
-    cliPath: FAKE_CLI,
-    args,
-    input: "hi",
-    cwd: dir,
-    timeoutMs: 20_000,
-    env: { ...process.env, FAKE_QODER_RECORD: record },
-  })
-
-  assert.equal(run.code, 0)
-  const recorded = JSON.parse(readFileSync(record, "utf8"))
-  // 内联文本不再出现在命令行里，只留文件路径。
-  assert.equal(recorded.argv.includes("--append-system-prompt"), false)
-  const fileIndex = recorded.argv.indexOf("--append-system-prompt-file")
-  assert.equal(fileIndex, originalIndex, "--append-system-prompt-file must keep the original flag position")
-  assert.match(recorded.systemPrompt.path, /append-system-prompt\.md$/)
-  assert.equal(recorded.systemPrompt.content, systemPrompt)
-  // 运行结束后临时目录整体删除。
-  assert.equal(existsSync(dirname(recorded.systemPrompt.path)), false)
 })
 
 test("parseCliResult reads the JSON document out of the CLI output", () => {
@@ -479,88 +465,4 @@ test("runCli rejects attachment data that is neither Uint8Array nor base64", asy
     }),
     /Uint8Array or a base64 string/,
   )
-})
-
-test("buildCliArgs puts --reasoning-effort after --append-system-prompt and before --strict-mcp-config", () => {
-  const args = buildCliArgs({
-    modelID: "Auto",
-    bridge: true,
-    appendSystemPrompt: "sys",
-    reasoningEffort: "xhigh",
-    additionalDirs: ["/extra"],
-  })
-  const promptIndex = args.indexOf("--append-system-prompt")
-  const effortIndex = args.indexOf("--reasoning-effort")
-  const mcpIndex = args.indexOf("--strict-mcp-config")
-  const dirIndex = args.indexOf("--add-dir")
-  assert.equal(args[effortIndex + 1], "xhigh")
-  assert.ok(promptIndex < effortIndex, "--reasoning-effort must come after --append-system-prompt")
-  assert.ok(effortIndex < mcpIndex, "--reasoning-effort must come before --strict-mcp-config")
-  assert.ok(mcpIndex < dirIndex, "--strict-mcp-config must come before --add-dir")
-  assert.deepEqual(args.slice(args.indexOf("--tools")), ["--tools", ""])
-})
-
-test("buildCliArgs skips --reasoning-effort for auto, undefined and unknown values", () => {
-  for (const value of [undefined, "auto", "bogus", "", 5, null]) {
-    assert.equal(buildCliArgs({ modelID: "Auto", reasoningEffort: value as never }).includes("--reasoning-effort"), false)
-  }
-  const full = buildCliArgs({ modelID: "Auto", reasoningEffort: "max" })
-  assert.deepEqual(full.slice(-2), ["--reasoning-effort", "max"])
-  const plain = buildCliArgs({ modelID: "Auto", appendSystemPrompt: "sys", reasoningEffort: "low" })
-  assert.deepEqual(plain.slice(plain.indexOf("--append-system-prompt")), [
-    "--append-system-prompt",
-    "sys",
-    "--reasoning-effort",
-    "low",
-  ])
-})
-
-test("resolveSpawnCommand on Windows wraps a .js CLI with node and keeps the argument order", () => {
-  const cliPath = "x/y/qoderclicn.js"
-  const args = ["-p", "hi"]
-  assert.deepEqual(resolveSpawnCommand(cliPath, args, "win32"), {
-    command: "node",
-    args: ["x/y/qoderclicn.js", "-p", "hi"],
-  })
-  // 大小写不敏感：Windows 上 .JS / .MJS / .CJS 同样需要 node 包装。
-  assert.deepEqual(resolveSpawnCommand("C:\\root\\QODERCLICN.JS", ["--list-models"], "win32"), {
-    command: "node",
-    args: ["C:\\root\\QODERCLICN.JS", "--list-models"],
-  })
-})
-
-test("resolveSpawnCommand on Windows wraps a .cmd CLI with cmd.exe /d /s /c", () => {
-  const cliPath = "C:\\root\\qodercli.CMD"
-  const args = ["--list-models"]
-  const resolved = resolveSpawnCommand(cliPath, args, "win32")
-  assert.equal(resolved.command, process.env.ComSpec ?? "cmd.exe")
-  assert.deepEqual(resolved.args, ["/d", "/s", "/c", "C:\\root\\qodercli.CMD", "--list-models"])
-  assert.deepEqual(resolveSpawnCommand("C:\\root\\qodercli.bat", [], "win32").args.slice(0, 4), [
-    "/d",
-    "/s",
-    "/c",
-    "C:\\root\\qodercli.bat",
-  ])
-})
-
-test("resolveSpawnCommand leaves .js CLIs untouched on non-Windows platforms", () => {
-  const cliPath = "/usr/lib/qoder/qoderclicn.js"
-  const args = ["-p", "hi"]
-  assert.deepEqual(resolveSpawnCommand(cliPath, args, "linux"), { command: cliPath, args })
-  assert.deepEqual(resolveSpawnCommand(cliPath, args, "darwin"), { command: cliPath, args })
-  // 非 win32 不因 .cmd/.bat 扩展名包装。
-  assert.deepEqual(resolveSpawnCommand("/tmp/qodercli.cmd", ["--version"], "linux"), {
-    command: "/tmp/qodercli.cmd",
-    args: ["--version"],
-  })
-})
-
-test("resolveSpawnCommand leaves Windows executables and extensionless CLIs untouched", () => {
-  const exePath = "C:\\tools\\qodercli.EXE"
-  assert.deepEqual(resolveSpawnCommand(exePath, ["--list-models"], "win32"), {
-    command: exePath,
-    args: ["--list-models"],
-  })
-  const bare = "C:\\tools\\qodercli"
-  assert.deepEqual(resolveSpawnCommand(bare, ["--version"], "win32"), { command: bare, args: ["--version"] })
 })

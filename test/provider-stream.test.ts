@@ -3,7 +3,6 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 
-import { OUTPUT_CONSTRAINT } from "../src/prompt.mjs"
 import { ModelFallbackError } from "../src/result.mjs"
 import { makeProvider, readLogged, withFakeEnv, PROMPT } from "./provider-test-helpers.ts"
 
@@ -150,8 +149,7 @@ test("doStream bridges host function tools: split envelopes become tool-call par
     const argv: string[] = recorded.argv
     assert.equal(argv.includes("--strict-mcp-config"), true)
     assert.deepEqual(argv.slice(argv.indexOf("--tools")), ["--tools", ""])
-    assert.equal(argv.includes("--append-system-prompt"), false)
-    assert.match(recorded.systemPrompt.content, /- bash: Run a shell command/)
+    assert.match(argv[argv.indexOf("--append-system-prompt") + 1]!, /- bash: Run a shell command/)
 
     const logged = readLogged(logFile)
     assert.equal(logged[0]!.bridge, true)
@@ -428,57 +426,81 @@ test("doStream forwards image parts to the CLI as --attachment temp files", asyn
   })
 })
 
-test("doStream appends OUTPUT_CONSTRAINT before the tool protocol and forwards the reasoning effort", async () => {
-  const { provider, dir } = makeProvider()
+test("doStream forwards the reasoning variant from providerOptions to the CLI flags", async () => {
+  const { provider, dir, logFile } = makeProvider()
   const model = provider.languageModel("Auto")
   const record = join(dir, "record.json")
-  const tools = [
-    {
-      type: "function",
-      name: "bash",
-      description: "Run a shell command",
-      inputSchema: { type: "object", properties: {} },
-    },
-  ]
-  await withFakeEnv({ FAKE_QODER_MODE: "bridge-stream", FAKE_QODER_RECORD: record }, async () => {
-    const { stream } = await model.doStream({
-      prompt: PROMPT,
-      tools,
-      providerOptions: { qodercn: { reasoningEffort: "medium" } },
-    })
+  const pair = (argv: string[], flag: string) => argv.slice(argv.indexOf(flag), argv.indexOf(flag) + 2)
+  const run = async (callOptions: Record<string, unknown>) => {
+    const { stream } = await model.doStream({ prompt: PROMPT, ...callOptions })
     for await (const _ of stream as unknown as AsyncIterable<any>) {
       // 排空
     }
-  })
-  const recorded = JSON.parse(readFileSync(record, "utf8")) as {
-    argv: string[]
-    systemPrompt: { path: string; content: string }
+    return (JSON.parse(readFileSync(record, "utf8")) as { argv: string[] }).argv
   }
-  const argv = recorded.argv
-  assert.equal(argv.includes("--append-system-prompt"), false)
-  const system = recorded.systemPrompt.content
-  assert.ok(system.startsWith("be brief\n\n"))
-  assert.ok(system.includes(OUTPUT_CONSTRAINT))
-  const constraintIndex = system.indexOf("# Visible output constraints")
-  const protocolIndex = system.indexOf("- bash: Run a shell command")
-  assert.ok(constraintIndex > 0, "OUTPUT_CONSTRAINT must be appended")
-  assert.ok(protocolIndex > constraintIndex, "tool protocol must follow OUTPUT_CONSTRAINT")
-  assert.equal(argv[argv.indexOf("--reasoning-effort") + 1], "medium")
+
+  await withFakeEnv({ FAKE_QODER_RECORD: record }, async () => {
+    // 强度档 → --reasoning-effort <档位>，调用日志记档位名。
+    let argv = await run({ providerOptions: { qodercn: { reasoningEffort: "high" } } })
+    assert.deepEqual(pair(argv, "--reasoning-effort"), ["--reasoning-effort", "high"])
+    assert.equal(argv.includes("--thinking"), false)
+    assert.equal(readLogged(logFile)[0]!.reasoning, "high")
+
+    // 关闭思考 → --thinking disabled。
+    argv = await run({ providerOptions: { qodercn: { thinking: { type: "disabled" } } } })
+    assert.deepEqual(pair(argv, "--thinking"), ["--thinking", "disabled"])
+    assert.equal(argv.includes("--reasoning-effort"), false)
+    assert.equal(readLogged(logFile)[1]!.reasoning, "none")
+
+    // 没选档位：两个参数都不传，日志不落 reasoning 字段。
+    argv = await run({})
+    assert.equal(argv.includes("--reasoning-effort"), false)
+    assert.equal(argv.includes("--thinking"), false)
+    assert.equal("reasoning" in readLogged(logFile)[2]!, false)
+  })
 })
 
-test("doStream reads reasoningEffort from the nested settings shape of providerOptions", async () => {
-  const { provider, dir } = makeProvider()
+test("doStream reads the reasoning variant under its own provider id only", async () => {
+  // 海外变体的 provider ID 是 qoder：放在 qodercn 下的档位不属于它。
+  const { provider, dir } = makeProvider({ variant: "qoder" })
   const model = provider.languageModel("Auto")
   const record = join(dir, "record.json")
-  await withFakeEnv({ FAKE_QODER_MODE: "bridge-stream", FAKE_QODER_RECORD: record }, async () => {
-    const { stream } = await model.doStream({
-      prompt: PROMPT,
-      providerOptions: { qodercn: { settings: { reasoningEffort: "xhigh" } } },
-    })
+  const run = async (providerOptions: Record<string, unknown>) => {
+    const { stream } = await model.doStream({ prompt: PROMPT, providerOptions })
     for await (const _ of stream as unknown as AsyncIterable<any>) {
       // 排空
     }
+    return (JSON.parse(readFileSync(record, "utf8")) as { argv: string[] }).argv
+  }
+
+  await withFakeEnv({ FAKE_QODER_RECORD: record }, async () => {
+    let argv = await run({ qodercn: { reasoningEffort: "low" } })
+    assert.equal(argv.includes("--reasoning-effort"), false)
+
+    argv = await run({ qoder: { reasoningEffort: "low" } })
+    const index = argv.indexOf("--reasoning-effort")
+    assert.deepEqual(argv.slice(index, index + 2), ["--reasoning-effort", "low"])
   })
-  const argv = (JSON.parse(readFileSync(record, "utf8")) as { argv: string[] }).argv
-  assert.equal(argv[argv.indexOf("--reasoning-effort") + 1], "xhigh")
+})
+
+test("doStream warns about an unknown effort and leaves the CLI at its default", async () => {
+  const { provider, dir, logFile } = makeProvider()
+  const model = provider.languageModel("Auto")
+  const record = join(dir, "record.json")
+
+  await withFakeEnv({ FAKE_QODER_RECORD: record }, async () => {
+    const { stream } = await model.doStream({ prompt: PROMPT, providerOptions: { qodercn: { reasoningEffort: "ultra" } } })
+    const parts: any[] = []
+    for await (const part of stream as unknown as AsyncIterable<any>) parts.push(part)
+
+    assert.equal(parts[0]!.type, "stream-start")
+    assert.equal(parts[0]!.warnings.length, 1)
+    assert.match(parts[0]!.warnings[0]!.message, /"ultra"/)
+    // 调用照常完成。
+    assert.equal(parts[parts.length - 1]!.type, "finish")
+
+    const argv = (JSON.parse(readFileSync(record, "utf8")) as { argv: string[] }).argv
+    assert.equal(argv.includes("--reasoning-effort"), false)
+  })
+  assert.equal("reasoning" in readLogged(logFile)[0]!, false)
 })

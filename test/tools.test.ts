@@ -47,35 +47,6 @@ test("renderToolProtocol lists every tool with its schema and the envelope shape
   assert.match(protocol, /Do not wrap tool calls in Markdown code fences/)
 })
 
-test("renderToolProtocol 允许无工具回答及调用前的简短进度", () => {
-  for (const tools of [[], [BASH]]) {
-    const protocol = renderToolProtocol(tools, { type: "auto" })
-    assert.match(protocol, /You may answer normally without calling a tool when no tool is needed, unless this turn explicitly requires a tool/)
-    assert.match(protocol, /Brief progress updates are allowed before tool calls/)
-    assert.match(protocol, /When a tool is needed, emit one or more tool-call envelopes/)
-    assert.doesNotMatch(protocol, /Reply with one or more tool calls and nothing else/)
-  }
-})
-
-test("renderToolProtocol 要求合法信封、等待真实结果且禁止假回执", () => {
-  const protocol = renderToolProtocol([BASH], undefined)
-  assert.match(protocol, /"name" must be one of the tool names listed above/)
-  assert.match(protocol, /"arguments" must be a JSON object that satisfies that tool's input schema/)
-  assert.match(protocol, /After emitting the tool calls, stop and wait/)
-  assert.match(protocol, /Never invent, guess or write a tool result\n  yourself, and never describe a result you did not receive/)
-  assert.match(protocol, /Do not simulate host acknowledgements or tool receipts/)
-})
-
-test("工具解析器不按正文中的 reasoning 或回执标记过滤文本", () => {
-  const text = "  分析报告\n[reasoning]\n[tool-result] 引用\n```text\n[assistant]\n```\n"
-  assert.deepEqual(extractToolCalls(text), { text, calls: [] })
-  const visible: string[] = []
-  const scanner = createToolCallScanner({ onText: (chunk) => visible.push(chunk) })
-  for (const character of text) scanner.push(character)
-  assert.deepEqual(scanner.finish(), { calls: [] })
-  assert.equal(visible.join(""), text)
-})
-
 test("renderToolProtocol honours toolChoice required and tool", () => {
   assert.match(renderToolProtocol([BASH], { type: "required" }), /This turn you must call at least one tool\./)
   assert.match(renderToolProtocol([BASH], { type: "tool", toolName: "bash" }), /This turn you must call the tool "bash"\./)
